@@ -254,6 +254,6 @@ ALTER TABLE requests ADD COLUMN last_used_at INTEGER;
             commands::install_cli,
             commands::relaunch_app
         ])
-        .run(tauri::generate_context!())
+        .run(tauri::tauri_build_context!())
         .expect("error while running tauri application");
 }

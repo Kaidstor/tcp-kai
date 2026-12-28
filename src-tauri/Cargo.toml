@@ -33,7 +33,7 @@ default = []
 cli = ["dep:clap", "dep:clap_complete", "dep:sqlx"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["codegen"] }
 
 [dependencies]
 tauri = { version = "2.11", features = ["devtools"] }
