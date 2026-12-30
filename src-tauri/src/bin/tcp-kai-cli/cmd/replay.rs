@@ -56,7 +56,7 @@ pub struct ReplayArgs {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Scenario {
     version: u32,
     mode: String,
@@ -70,7 +70,7 @@ struct Scenario {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScenarioStep {
     id: String,
     collection: String,
@@ -92,7 +92,7 @@ struct ScenarioStep {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StepExpect {
     #[serde(default)]
     ok: Option<bool>,
@@ -146,15 +146,48 @@ struct CheckReport {
     detail: Option<String>,
 }
 
+enum BodyTemplate {
+    /// Структурированный JSON: `{{var}}` подставляется внутри строковых узлов,
+    /// сериализация идёт после подстановки — кавычки и переносы экранируются.
+    Json(Value),
+    /// Сырой строковый шаблон (например, пустой или с некавычечными `{{id}}`);
+    /// после подстановки непустое тело проверяется парсером JSON.
+    Raw(String),
+}
+
 struct PreparedStep {
     step: ScenarioStep,
     collection_name: String,
     request_name: String,
     pattern: String,
     url_tpl: String,
-    body_tpl: String,
-    static_env: Vec<EnvVar>,
+    body_tpl: BodyTemplate,
+    /// pack → scenario.vars (перекрываются captured_runtime, затем override_env)
+    base_env: Vec<EnvVar>,
+    /// step.vars → --var (перекрывают и base_env, и captured_runtime)
+    override_env: Vec<EnvVar>,
     static_target: Option<String>,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if host.contains(':') {
+        host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    } else {
+        host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    }
+}
+
+/// Извлекает статическую часть хоста до `:port` для ранней проверки non-loopback
+/// в динамических адресах вроде `10.0.0.1:{{port}}`.
+fn static_host_part(target: &str) -> Option<&str> {
+    if let Some(rest) = target.strip_prefix('[') {
+        rest.split_once("]:").map(|(h, _)| h)
+    } else {
+        target.split_once(':').map(|(h, _)| h)
+    }
 }
 
 /// Проверяет, что адрес `HOST:PORT` указывает строго на loopback
@@ -182,7 +215,7 @@ pub fn is_loopback_target(target: &str) -> bool {
     if !is_valid_port(port_str) || host.contains(':') {
         return false;
     }
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    is_loopback_host(host)
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -240,11 +273,84 @@ fn value_to_var_string(value: &Value) -> String {
     }
 }
 
-fn step_body_template(step_body: Option<&Value>, saved_body: Option<&str>) -> String {
+fn step_body_template(step_body: Option<&Value>, saved_body: Option<&str>) -> BodyTemplate {
     match step_body {
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
-        None => saved_body.unwrap_or_default().to_string(),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                BodyTemplate::Raw(String::new())
+            } else if let Ok(v) = serde_json::from_str::<Value>(s) {
+                BodyTemplate::Json(v)
+            } else {
+                BodyTemplate::Raw(s.clone())
+            }
+        }
+        Some(other) => BodyTemplate::Json(other.clone()),
+        None => {
+            let saved = saved_body.unwrap_or_default();
+            if saved.trim().is_empty() {
+                BodyTemplate::Raw(String::new())
+            } else if let Ok(v) = serde_json::from_str::<Value>(saved) {
+                BodyTemplate::Json(v)
+            } else {
+                BodyTemplate::Raw(saved.to_string())
+            }
+        }
+    }
+}
+
+fn substitute_json_strings(value: &mut Value, env: &[EnvVar], unresolved: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            *s = vars::substitute(s, env);
+            for name in vars::placeholders(s) {
+                if !unresolved.contains(&name) {
+                    unresolved.push(name);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_json_strings(item, env, unresolved);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                substitute_json_strings(val, env, unresolved);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn render_body(
+    tpl: &BodyTemplate,
+    env: &[EnvVar],
+    step_id: &str,
+) -> Result<(String, Vec<String>), CliError> {
+    match tpl {
+        BodyTemplate::Json(val) => {
+            let mut cloned = val.clone();
+            let mut unresolved = Vec::new();
+            substitute_json_strings(&mut cloned, env, &mut unresolved);
+            let serialized = serde_json::to_string(&cloned).map_err(|e| {
+                CliError::config(format!(
+                    "шаг «{step_id}»: не удалось сериализовать тело запроса: {e}"
+                ))
+            })?;
+            Ok((serialized, unresolved))
+        }
+        BodyTemplate::Raw(raw) => {
+            let rendered = vars::substitute(raw, env);
+            let unresolved = vars::placeholders(&rendered);
+            if !rendered.trim().is_empty() {
+                serde_json::from_str::<Value>(&rendered).map_err(|e| {
+                    CliError::config(format!(
+                        "шаг «{step_id}»: невалидный JSON тела после подстановки переменных: {e}"
+                    ))
+                })?;
+            }
+            Ok((rendered, unresolved))
+        }
     }
 }
 
@@ -346,6 +452,7 @@ async fn prepare_steps(
     scenario: Scenario,
     cli_vars: &[(String, String)],
     dry_run: bool,
+    p: &mut Printer,
 ) -> Result<(Option<String>, Vec<String>, Vec<PreparedStep>), CliError> {
     let mut prepared = Vec::with_capacity(scenario.steps.len());
     let mut prior_captures: BTreeSet<String> = BTreeSet::new();
@@ -391,27 +498,30 @@ async fn prepare_steps(
         let pack = super::pack(&packs, &collection, step.env.as_deref())?;
         let body_tpl = step_body_template(step.body.as_ref(), request.body.as_deref());
 
-        // Приоритет статических переменных: пак БД → scenario.vars → step.vars → --var
-        let mut static_env: Vec<EnvVar> = pack.map(|p| p.vars.clone()).unwrap_or_default();
+        // Приоритет переменных: pack → scenario.vars → captured_runtime → step.vars → --var
+        let mut base_env: Vec<EnvVar> = pack.map(|p| p.vars.clone()).unwrap_or_default();
         for (k, v) in &scenario.vars {
-            static_env.push(EnvVar {
+            base_env.push(EnvVar {
                 key: k.clone(),
                 value: v.clone(),
             });
         }
+        let mut override_env = Vec::with_capacity(step.vars.len() + cli_vars.len());
         for (k, v) in &step.vars {
-            static_env.push(EnvVar {
+            override_env.push(EnvVar {
                 key: k.clone(),
                 value: v.clone(),
             });
         }
         for (k, v) in cli_vars {
-            static_env.push(EnvVar {
+            override_env.push(EnvVar {
                 key: k.clone(),
                 value: v.clone(),
             });
         }
 
+        let mut static_env = base_env.clone();
+        static_env.extend(override_env.iter().cloned());
         let static_connection = vars::substitute(&url_tpl, &static_env);
         let unresolved = vars::placeholders(&static_connection);
         let static_target = if unresolved.is_empty() {
@@ -427,18 +537,35 @@ async fn prepare_steps(
                 .iter()
                 .filter(|name| !prior_captures.contains(*name))
                 .collect();
-            if !missing.is_empty() || dry_run {
+            if !missing.is_empty() {
                 return Err(CliError::config(format!(
                     "шаг «{}»: в адресе «{static_connection}» остались неразрешённые переменные: {}",
                     step.id,
-                    unresolved
+                    missing
                         .iter()
                         .map(|n| format!("{{{{{n}}}}}"))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )));
             }
-            None
+            // Если хост статический (без {{...}}), сразу отклоняем non-loopback вроде 10.0.0.1:{{port}}
+            if let Some(host) = static_host_part(&static_connection) {
+                if vars::placeholders(host).is_empty() && !is_loopback_host(host) {
+                    return Err(local_only_err(format!(
+                        "шаг «{}»: адрес «{static_connection}» не является loopback (разрешены только 127.0.0.1, localhost, [::1])",
+                        step.id
+                    )));
+                }
+            }
+            if dry_run {
+                p.warn(format!(
+                    "шаг «{}»: адрес «{static_connection}» зависит от capture — окончательная loopback-проверка выполнится после capture",
+                    step.id
+                ));
+                Some(static_connection)
+            } else {
+                None
+            }
         };
 
         for k in step.capture.keys() {
@@ -452,7 +579,8 @@ async fn prepare_steps(
             pattern,
             url_tpl,
             body_tpl,
-            static_env,
+            base_env,
+            override_env,
             static_target,
         });
     }
@@ -526,16 +654,7 @@ fn print_step_text(step: &StepReport, show_body: Option<&str>) {
     }
 }
 
-pub async fn run(args: ReplayArgs, p: &mut Printer) -> Result<Done, CliError> {
-    let pool = super::open_db().await?;
-    run_with_pool(args, &pool, p).await
-}
-
-pub async fn run_with_pool(
-    args: ReplayArgs,
-    pool: &SqlitePool,
-    p: &mut Printer,
-) -> Result<Done, CliError> {
+fn parse_and_validate(args: &ReplayArgs) -> Result<(Scenario, Vec<(String, String)>), CliError> {
     let raw_file = super::read_file(&args.file)?;
     let scenario: Scenario = serde_json::from_str(&raw_file)
         .map_err(|e| CliError::usage(format!("невалидный JSON сценария {}: {e}", args.file)))?;
@@ -545,9 +664,36 @@ pub async fn run_with_pool(
     for kv in &args.var {
         cli_vars.push(super::split_var(kv)?);
     }
+    Ok((scenario, cli_vars))
+}
 
+pub async fn run(args: ReplayArgs, p: &mut Printer) -> Result<Done, CliError> {
+    // Читаем и валидируем файл до open_db(), чтобы отсутствующий файл или битый
+    // сценарий возвращали not_found/usage даже без инициализированной БД.
+    let (scenario, cli_vars) = parse_and_validate(&args)?;
+    let pool = super::open_db().await?;
+    run_parsed(args, scenario, cli_vars, &pool, p).await
+}
+
+#[cfg(test)]
+async fn run_with_pool(
+    args: ReplayArgs,
+    pool: &SqlitePool,
+    p: &mut Printer,
+) -> Result<Done, CliError> {
+    let (scenario, cli_vars) = parse_and_validate(&args)?;
+    run_parsed(args, scenario, cli_vars, pool, p).await
+}
+
+async fn run_parsed(
+    args: ReplayArgs,
+    scenario: Scenario,
+    cli_vars: Vec<(String, String)>,
+    pool: &SqlitePool,
+    p: &mut Printer,
+) -> Result<Done, CliError> {
     let (description, redact_paths, prepared) =
-        prepare_steps(pool, scenario, &cli_vars, args.dry_run).await?;
+        prepare_steps(pool, scenario, &cli_vars, args.dry_run, p).await?;
 
     if args.dry_run {
         let steps: Vec<StepReport> = prepared
@@ -615,13 +761,15 @@ pub async fn run_with_pool(
             continue;
         }
 
-        let mut env = ps.static_env;
+        // Порядок приоритета: pack → scenario.vars → captured_runtime → step.vars → --var
+        let mut env = ps.base_env;
         for (k, v) in &captured_runtime {
             env.push(EnvVar {
                 key: k.clone(),
                 value: v.clone(),
             });
         }
+        env.extend(ps.override_env);
 
         let connection = vars::substitute(&ps.url_tpl, &env);
         let unresolved_url = vars::placeholders(&connection);
@@ -681,8 +829,32 @@ pub async fn run_with_pool(
             continue;
         }
 
-        let body_sent = vars::substitute(&ps.body_tpl, &env);
-        for name in vars::placeholders(&body_sent) {
+        let (body_sent, unresolved_body) = match render_body(&ps.body_tpl, &env, &ps.step.id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let rep = StepReport {
+                    id: ps.step.id.clone(),
+                    collection: ps.collection_name,
+                    request: ps.request_name,
+                    target: Some(connection),
+                    status: "failed",
+                    duration_ms: None,
+                    captured: BTreeMap::new(),
+                    redacted_paths: Vec::new(),
+                    checks: Vec::new(),
+                    body: None,
+                    body_truncated: false,
+                    error: Some(err.message.clone()),
+                };
+                if !p.json {
+                    print_step_text(&rep, None);
+                }
+                first_failure = Some((ps.step.id, err));
+                step_reports.push(rep);
+                continue;
+            }
+        };
+        for name in unresolved_body {
             p.warn(format!(
                 "шаг «{}»: {{{{{name}}}}} в теле осталась без значения",
                 ps.step.id
@@ -817,12 +989,12 @@ pub async fn run_with_pool(
             for (path, expected) in &expect.equals {
                 let (passed, detail) = match resolve_json_path(&raw_reply, path) {
                     Some(actual) if actual == expected => (true, None),
-                    Some(actual) => {
-                        let actual_display = if redact::is_sensitive_path(path, &redact_paths) {
-                            redact::REDACTED.to_string()
-                        } else {
-                            actual.to_string()
-                        };
+                    Some(_) => {
+                        let safe_raw = resolve_json_path(&safe_reply, path)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| redact::REDACTED.to_string());
+                        let (actual_display, _) =
+                            redact::truncate_body(&safe_raw, args.max_body_bytes);
                         (
                             false,
                             Some(format!("ожидалось {expected}, получено {actual_display}")),
@@ -845,7 +1017,7 @@ pub async fn run_with_pool(
             }
         }
 
-        // 3. capture из сырого ответа; в лог/отчёт чувствительные пути маскируются
+        // 3. capture из сырого ответа; отображаемое значение всегда берётся из safe_reply
         let mut step_captured_raw = BTreeMap::new();
         let mut step_captured_display = BTreeMap::new();
         for (var_name, path) in &ps.step.capture {
@@ -857,7 +1029,10 @@ pub async fn run_with_pool(
                     {
                         redact::REDACTED.to_string()
                     } else {
-                        let (bounded, _) = redact::truncate_body(&raw_val, args.max_body_bytes);
+                        let safe_str = resolve_json_path(&safe_reply, path)
+                            .map(value_to_var_string)
+                            .unwrap_or_else(|| redact::REDACTED.to_string());
+                        let (bounded, _) = redact::truncate_body(&safe_str, args.max_body_bytes);
                         bounded
                     };
                     step_captured_raw.insert(var_name.clone(), raw_val);
@@ -1096,7 +1271,11 @@ mod tests {
 
                 let response_payload = match pattern.as_str() {
                     "org.bootstrap" => serde_json::json!({
-                        "org": { "id": "org-synthetic-42", "name": "Demo Org" },
+                        "org": {
+                            "id": "org-synthetic-42",
+                            "name": "Demo Org",
+                            "note": "quote \" and\nnewline"
+                        },
                         "sessionToken": "CANARY_SECRET_SESSION_TOKEN",
                         "items": [
                             { "name": "alpha", "apiKey": "CANARY_SECRET_API_KEY" }
@@ -1104,6 +1283,7 @@ mod tests {
                     }),
                     "org.get-details" => serde_json::json!({
                         "orgId": data["orgId"],
+                        "note": data["note"],
                         "status": "active",
                         "apiKey": "CANARY_STEP2_API_KEY"
                     }),
@@ -1592,5 +1772,284 @@ mod tests {
         assert_eq!(done.data["steps"][1]["status"], "skipped");
         let frames = server.await.expect("server");
         assert_eq!(frames.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_masks_parent_object_in_capture_and_equals_and_escapes_json_body() {
+        let tmp = TempDir::new("parent-and-escape");
+        let db_file = tmp.join("app.db");
+        let pool = create_temp_db(&db_file).await;
+
+        let (addr, server) = spawn_mock_nest_server(2).await;
+        let col_id = db::insert_collection(&pool, "demo").await.unwrap();
+        db::insert_request(
+            &pool,
+            &db::NewRequest {
+                collection_id: col_id,
+                name: "bootstrap",
+                url: &addr,
+                cmd: "org.bootstrap",
+                body: "{}",
+                emit: false,
+            },
+        )
+        .await
+        .unwrap();
+        db::insert_request(
+            &pool,
+            &db::NewRequest {
+                collection_id: col_id,
+                name: "details",
+                url: &addr,
+                cmd: "org.get-details",
+                body: "{}",
+                emit: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Захват строки с кавычками и переводом строки + подстановка в structured JSON body
+        // + захват родительского объекта `response` с секретами внутри
+        let escape_file = tmp.join("escape.json");
+        std::fs::write(
+            &escape_file,
+            serde_json::json!({
+                "version": 1,
+                "mode": "local_read_only",
+                "steps": [
+                    {
+                        "id": "s1",
+                        "collection": "demo",
+                        "request": "bootstrap",
+                        "capture": {
+                            "orgId": "response.org.id",
+                            "note": "response.org.note",
+                            "snapshot": "response"
+                        }
+                    },
+                    {
+                        "id": "s2",
+                        "collection": "demo",
+                        "request": "details",
+                        "body": { "orgId": "{{orgId}}", "note": "{{note}}" },
+                        "expect": {
+                            "equals": {
+                                "response": { "wrong": true }
+                            }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut p = Printer::new(true);
+        let done = run_with_pool(
+            ReplayArgs {
+                file: escape_file.to_string_lossy().into_owned(),
+                var: Vec::new(),
+                dry_run: false,
+                show_bodies: false,
+                max_body_bytes: redact::DEFAULT_MAX_BODY_BYTES,
+            },
+            &pool,
+            &mut p,
+        )
+        .await
+        .expect("partial result");
+
+        // Шаг 2 получил корректно экранированный JSON (не data: null!)
+        let frames = server.await.expect("server");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].1["note"], "quote \" and\nnewline");
+
+        // Шаг 2 упал на expect.equals по родительскому `response`, но ни один canary-секрет
+        // не утек ни в captured.snapshot шага 1, ни в checks/error шага 2
+        assert_eq!(done.code, code::NOT_APPLIED);
+        let serialized_data = serde_json::to_string(&done.data).unwrap();
+        let err_msg = done
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("");
+        for canary in [
+            "CANARY_SECRET_SESSION_TOKEN",
+            "CANARY_SECRET_API_KEY",
+            "CANARY_STEP2_API_KEY",
+        ] {
+            assert!(
+                !serialized_data.contains(canary),
+                "утечка {canary} в data: {serialized_data}"
+            );
+            assert!(
+                !err_msg.contains(canary),
+                "утечка {canary} в error: {err_msg}"
+            );
+        }
+        assert!(done.data["steps"][0]["captured"]["snapshot"]
+            .as_str()
+            .unwrap()
+            .contains(redact::REDACTED));
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_unknown_fields_and_handles_dynamic_dry_run_targets() {
+        let tmp = TempDir::new("deny-and-dyn-dry");
+        let db_file = tmp.join("app.db");
+        let pool = create_temp_db(&db_file).await;
+
+        let col_id = db::insert_collection(&pool, "svc").await.unwrap();
+        db::insert_request(
+            &pool,
+            &db::NewRequest {
+                collection_id: col_id,
+                name: "step1",
+                url: "127.0.0.1:18011",
+                cmd: "svc.one",
+                body: "{}",
+                emit: false,
+            },
+        )
+        .await
+        .unwrap();
+        db::insert_request(
+            &pool,
+            &db::NewRequest {
+                collection_id: col_id,
+                name: "step2",
+                url: "127.0.0.1:{{port}}",
+                cmd: "svc.two",
+                body: "{}",
+                emit: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. deny_unknown_fields: опечатка redact_paths вместо redactPaths → usage (код 2)
+        let typo_file = tmp.join("typo.json");
+        std::fs::write(
+            &typo_file,
+            serde_json::json!({
+                "version": 1,
+                "mode": "local_read_only",
+                "redact_paths": ["response.secret"],
+                "steps": [{ "id": "s1", "collection": "svc", "request": "step1" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut p = Printer::new(true);
+        let err = match run_with_pool(
+            ReplayArgs {
+                file: typo_file.to_string_lossy().into_owned(),
+                var: Vec::new(),
+                dry_run: true,
+                show_bodies: false,
+                max_body_bytes: redact::DEFAULT_MAX_BODY_BYTES,
+            },
+            &pool,
+            &mut p,
+        )
+        .await
+        {
+            Ok(_) => panic!("неизвестное поле redact_paths должно отклоняться"),
+            Err(e) => e,
+        };
+        assert_eq!((err.code, err.kind), (code::TOOL, "usage"));
+
+        // 2. --dry-run на 127.0.0.1:{{port}} (где port из capture шага 1) проходит с warning
+        let dyn_ok_file = tmp.join("dyn-ok.json");
+        std::fs::write(
+            &dyn_ok_file,
+            serde_json::json!({
+                "version": 1,
+                "mode": "local_read_only",
+                "steps": [
+                    {
+                        "id": "s1",
+                        "collection": "svc",
+                        "request": "step1",
+                        "capture": { "port": "response.port" }
+                    },
+                    {
+                        "id": "s2",
+                        "collection": "svc",
+                        "request": "step2"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut p = Printer::new(true);
+        let done = run_with_pool(
+            ReplayArgs {
+                file: dyn_ok_file.to_string_lossy().into_owned(),
+                var: Vec::new(),
+                dry_run: true,
+                show_bodies: false,
+                max_body_bytes: redact::DEFAULT_MAX_BODY_BYTES,
+            },
+            &pool,
+            &mut p,
+        )
+        .await
+        .expect("dry-run с 127.0.0.1:{{port}} должен проходить");
+        assert_eq!(done.code, code::OK);
+        assert_eq!(done.data["steps"][1]["target"], "127.0.0.1:{{port}}");
+        assert!(
+            p.warnings()
+                .iter()
+                .any(|w| w.contains("capture") && w.contains("loopback")),
+            "ожидалось предупреждение о проверке после capture: {:?}",
+            p.warnings()
+        );
+
+        // 3. 10.0.0.1:{{port}} отклоняется сразу как local_only (код 2) даже в --dry-run
+        let dyn_remote_file = tmp.join("dyn-remote.json");
+        std::fs::write(
+            &dyn_remote_file,
+            serde_json::json!({
+                "version": 1,
+                "mode": "local_read_only",
+                "steps": [
+                    {
+                        "id": "s1",
+                        "collection": "svc",
+                        "request": "step1",
+                        "capture": { "port": "response.port" }
+                    },
+                    {
+                        "id": "s2",
+                        "collection": "svc",
+                        "request": "step2",
+                        "url": "10.0.0.1:{{port}}"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut p = Printer::new(true);
+        let err = match run_with_pool(
+            ReplayArgs {
+                file: dyn_remote_file.to_string_lossy().into_owned(),
+                var: Vec::new(),
+                dry_run: true,
+                show_bodies: false,
+                max_body_bytes: redact::DEFAULT_MAX_BODY_BYTES,
+            },
+            &pool,
+            &mut p,
+        )
+        .await
+        {
+            Ok(_) => panic!("10.0.0.1:{{port}} должен отклоняться"),
+            Err(e) => e,
+        };
+        assert_eq!((err.code, err.kind), (code::TOOL, "local_only"));
     }
 }

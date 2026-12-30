@@ -12,11 +12,12 @@ pub const REDACTED: &str = "[redacted]";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024;
 
 /// Имя поля похоже на секрет/учётные данные?
-/// Сравнение без учёта регистра: вхождения `password`/`passwd`/`pwd`/`secret`/
-/// `passphrase`/`credential`/`privatekey`/`authorization`/`cookie`, суффиксы
-/// `token`/`_key`/`apikey`/`_salt`/`_jwt`/`_hash`, точные `salt`/`jwt`.
+/// Сравнение без учёта регистра (дефисы приводятся к `_`): вхождения
+/// `password`/`passwd`/`pwd`/`secret`/`passphrase`/`credential`/`privatekey`/
+/// `authorization`/`cookie`, суффиксы `token`/`tokens`/`_key`/`_keys`/
+/// `apikey`/`apikeys`/`_salt`/`_jwt`/`_hash`, точные `salt`/`jwt`.
 pub fn is_sensitive_field(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase().replace('-', "_");
     const CONTAINS: &[&str] = &[
         "password",
         "passwd",
@@ -28,7 +29,9 @@ pub fn is_sensitive_field(name: &str) -> bool {
         "authorization",
         "cookie",
     ];
-    const SUFFIXES: &[&str] = &["token", "_key", "apikey", "_salt", "_jwt", "_hash"];
+    const SUFFIXES: &[&str] = &[
+        "token", "tokens", "_key", "_keys", "apikey", "apikeys", "_salt", "_jwt", "_hash",
+    ];
     const EXACT: &[&str] = &["salt", "jwt"];
 
     CONTAINS.iter().any(|p| n.contains(p))
@@ -350,6 +353,30 @@ mod tests {
         assert!(is_sensitive_path("response.org.taxId", &extra));
         assert!(!is_sensitive_path("response.org.id", &extra));
         assert!(!is_sensitive_path("response.org.token_count", &extra));
+    }
+
+    #[test]
+    fn sensitive_field_handles_plurals_and_hyphens_without_false_positives() {
+        for sensitive in [
+            "tokens",
+            "sessionTokens",
+            "apiKeys",
+            "api_keys",
+            "x-api-key",
+            "x-auth-token",
+            "private-key",
+        ] {
+            assert!(
+                is_sensitive_field(sensitive),
+                "«{sensitive}» должен считаться чувствительным"
+            );
+        }
+        for safe in ["token_count", "monkey", "monkeys", "keyboard", "author"] {
+            assert!(
+                !is_sensitive_field(safe),
+                "«{safe}» не должен маскироваться"
+            );
+        }
     }
 
     #[test]

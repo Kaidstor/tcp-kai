@@ -128,6 +128,11 @@ impl Printer {
         }
     }
 
+    #[cfg(test)]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// Текст результата человеку команды печатают сами: здесь в текстовом
     /// режиме печатается только отказ.
     pub fn finish(&self, command: &str, result: Result<Done, CliError>) -> ExitCode {

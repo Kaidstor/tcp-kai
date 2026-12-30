@@ -204,21 +204,39 @@ fn reply_value(message: &str) -> serde_json::Value {
     serde_json::from_str(message).unwrap_or_else(|_| serde_json::Value::String(message.into()))
 }
 
-fn prepare_reply(raw: &str, redact: bool) -> (serde_json::Value, String, Vec<String>) {
+struct PreparedReply {
+    reply: serde_json::Value,
+    formatted: String,
+    masked_paths: Vec<String>,
+    non_json_unredacted: bool,
+}
+
+fn prepare_reply(raw: &str, redact: bool) -> PreparedReply {
     if !redact {
-        return (reply_value(raw), format_json(raw), Vec::new());
+        return PreparedReply {
+            reply: reply_value(raw),
+            formatted: format_json(raw),
+            masked_paths: Vec::new(),
+            non_json_unredacted: false,
+        };
     }
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(mut val) => {
-            let masked = crate::redact::redact_value(&mut val, &[]);
+            let masked_paths = crate::redact::redact_value(&mut val, &[]);
             let formatted = serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_string());
-            (val, formatted, masked)
+            PreparedReply {
+                reply: val,
+                formatted,
+                masked_paths,
+                non_json_unredacted: false,
+            }
         }
-        Err(_) => (
-            serde_json::Value::String(raw.into()),
-            raw.to_string(),
-            Vec::new(),
-        ),
+        Err(_) => PreparedReply {
+            reply: serde_json::Value::String(raw.into()),
+            formatted: raw.to_string(),
+            masked_paths: Vec::new(),
+            non_json_unredacted: true,
+        },
     }
 }
 
@@ -365,18 +383,29 @@ pub async fn run(args: SendArgs, p: &mut Printer) -> Result<Done, CliError> {
     // ⟳ в сводке — ответ пришёл по переиспользованному соединению из пула
     let reuse_mark = if reused { " ⟳" } else { "" };
 
-    let (reply, received, masked_paths) = if response.ok && !emit {
+    let prepared = if response.ok && !emit {
         prepare_reply(&response.message, args.redact)
     } else {
-        (
-            serde_json::Value::Null,
-            format_json(&response.message),
-            Vec::new(),
-        )
+        PreparedReply {
+            reply: serde_json::Value::Null,
+            formatted: format_json(&response.message),
+            masked_paths: Vec::new(),
+            non_json_unredacted: false,
+        }
     };
-    if !masked_paths.is_empty() {
-        p.warn(format!("замаскированы поля: {}", masked_paths.join(", ")));
+    if prepared.non_json_unredacted {
+        p.warn(
+            "--redact применяется только к JSON-ответам; получен не-JSON ответ, маскирование не выполнено",
+        );
     }
+    if !prepared.masked_paths.is_empty() {
+        p.warn(format!(
+            "замаскированы поля: {}",
+            prepared.masked_paths.join(", ")
+        ));
+    }
+    let reply = prepared.reply;
+    let received = prepared.formatted;
 
     // в историю едет тело с {{vars}}, как это делает приложение: у
     // подставленного тела внутри может лежать секрет из sec, а история —
@@ -481,18 +510,24 @@ mod tests {
     fn prepare_reply_redacts_only_when_enabled() {
         let raw = r#"{"response":{"id":1,"sessionToken":"CANARY_SEND_TOK"}}"#;
 
-        let (plain_val, plain_text, plain_masked) = prepare_reply(raw, false);
-        assert!(plain_masked.is_empty());
-        assert_eq!(plain_val["response"]["sessionToken"], "CANARY_SEND_TOK");
-        assert!(plain_text.contains("CANARY_SEND_TOK"));
+        let plain = prepare_reply(raw, false);
+        assert!(plain.masked_paths.is_empty());
+        assert!(!plain.non_json_unredacted);
+        assert_eq!(plain.reply["response"]["sessionToken"], "CANARY_SEND_TOK");
+        assert!(plain.formatted.contains("CANARY_SEND_TOK"));
 
-        let (safe_val, safe_text, safe_masked) = prepare_reply(raw, true);
-        assert_eq!(safe_masked, vec!["response.sessionToken"]);
+        let safe = prepare_reply(raw, true);
+        assert_eq!(safe.masked_paths, vec!["response.sessionToken"]);
+        assert!(!safe.non_json_unredacted);
         assert_eq!(
-            safe_val["response"]["sessionToken"],
+            safe.reply["response"]["sessionToken"],
             crate::redact::REDACTED
         );
-        assert!(!safe_text.contains("CANARY_SEND_TOK"));
-        assert!(safe_text.contains(crate::redact::REDACTED));
+        assert!(!safe.formatted.contains("CANARY_SEND_TOK"));
+        assert!(safe.formatted.contains(crate::redact::REDACTED));
+
+        let non_json = prepare_reply("plain text", true);
+        assert!(non_json.non_json_unredacted);
+        assert!(non_json.masked_paths.is_empty());
     }
 }
