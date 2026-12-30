@@ -10,6 +10,7 @@ pub mod import;
 pub mod ls;
 pub mod new;
 pub mod parse;
+pub mod replay;
 pub mod send;
 pub mod skills;
 

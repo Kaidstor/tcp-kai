@@ -74,6 +74,10 @@ pub struct SendArgs {
     /// шлёт напрямую, мимо демона — иначе трассу не увидеть)
     #[arg(short = 'v', long = "verbose")]
     pub verbose: bool,
+
+    /// Маскировать чувствительные поля в выводе (stdout, --json и история)
+    #[arg(long = "redact")]
+    pub redact: bool,
 }
 
 /// Красивый JSON — как в приложении; не-JSON остаётся собой.
@@ -198,6 +202,24 @@ fn transport_error(message: &str) -> CliError {
 
 fn reply_value(message: &str) -> serde_json::Value {
     serde_json::from_str(message).unwrap_or_else(|_| serde_json::Value::String(message.into()))
+}
+
+fn prepare_reply(raw: &str, redact: bool) -> (serde_json::Value, String, Vec<String>) {
+    if !redact {
+        return (reply_value(raw), format_json(raw), Vec::new());
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut val) => {
+            let masked = crate::redact::redact_value(&mut val, &[]);
+            let formatted = serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_string());
+            (val, formatted, masked)
+        }
+        Err(_) => (
+            serde_json::Value::String(raw.into()),
+            raw.to_string(),
+            Vec::new(),
+        ),
+    }
 }
 
 /// NestJS кладёт исключение обработчика в поле `err` конверта ответа.
@@ -343,7 +365,18 @@ pub async fn run(args: SendArgs, p: &mut Printer) -> Result<Done, CliError> {
     // ⟳ в сводке — ответ пришёл по переиспользованному соединению из пула
     let reuse_mark = if reused { " ⟳" } else { "" };
 
-    let received = format_json(&response.message);
+    let (reply, received, masked_paths) = if response.ok && !emit {
+        prepare_reply(&response.message, args.redact)
+    } else {
+        (
+            serde_json::Value::Null,
+            format_json(&response.message),
+            Vec::new(),
+        )
+    };
+    if !masked_paths.is_empty() {
+        p.warn(format!("замаскированы поля: {}", masked_paths.join(", ")));
+    }
 
     // в историю едет тело с {{vars}}, как это делает приложение: у
     // подставленного тела внутри может лежать секрет из sec, а история —
@@ -387,7 +420,6 @@ pub async fn run(args: SendArgs, p: &mut Printer) -> Result<Done, CliError> {
         return Ok(Done::ok(()));
     }
 
-    let reply = reply_value(&response.message);
     if !p.json {
         println!("{received}");
         eprintln!(
@@ -443,5 +475,24 @@ mod tests {
         let reply = reply_value(r#"{"response":{"ok":1},"isDisposed":true,"err":null}"#);
         assert!(service_error(&reply).is_none());
         assert_eq!(reply_value("не json"), serde_json::json!("не json"));
+    }
+
+    #[test]
+    fn prepare_reply_redacts_only_when_enabled() {
+        let raw = r#"{"response":{"id":1,"sessionToken":"CANARY_SEND_TOK"}}"#;
+
+        let (plain_val, plain_text, plain_masked) = prepare_reply(raw, false);
+        assert!(plain_masked.is_empty());
+        assert_eq!(plain_val["response"]["sessionToken"], "CANARY_SEND_TOK");
+        assert!(plain_text.contains("CANARY_SEND_TOK"));
+
+        let (safe_val, safe_text, safe_masked) = prepare_reply(raw, true);
+        assert_eq!(safe_masked, vec!["response.sessionToken"]);
+        assert_eq!(
+            safe_val["response"]["sessionToken"],
+            crate::redact::REDACTED
+        );
+        assert!(!safe_text.contains("CANARY_SEND_TOK"));
+        assert!(safe_text.contains(crate::redact::REDACTED));
     }
 }

@@ -11,6 +11,7 @@
 mod cmd;
 mod daemon;
 mod output;
+mod redact;
 mod sec;
 mod vars;
 
@@ -39,7 +40,8 @@ use output::{CliError, Done, Printer};
         tcp-kai ls                                      # коллекции\n  \
         tcp-kai ls coordinator                          # запросы коллекции\n  \
         tcp-kai envs coordinator                        # паки переменных\n  \
-        tcp-kai doctor coordinator -e prod              # база, коллекции, доступность адреса\n\n\
+        tcp-kai doctor coordinator -e prod              # база, коллекции, доступность адреса\n  \
+        tcp-kai replay scenario.json --dry-run          # локальный read-only сценарий\n\n\
         --json на любой команде: конверт {v, command, exit, data, warning, error{kind, message}}\n\
         в stdout, отказ — тем же конвертом. У send в data — ответ сервиса как есть.\n\n\
         Коды выхода:\n  \
@@ -75,6 +77,8 @@ enum Cmd {
     Parse(cmd::parse::ParseArgs),
     /// Последние обмены запроса из общей с GUI истории
     History(cmd::history::HistoryArgs),
+    /// Локальный read-only сценарий из JSON (loopback, без записи в историю)
+    Replay(cmd::replay::ReplayArgs),
     /// Диагностика: база приложения, коллекции, доступность адреса из пака
     Doctor(cmd::doctor::DoctorArgs),
     /// Keep-alive-демон: пул TCP-соединений между вызовами (run/status/stop)
@@ -98,6 +102,7 @@ impl Cmd {
             Cmd::Import(_) => "import",
             Cmd::Parse(_) => "parse",
             Cmd::History(_) => "history",
+            Cmd::Replay(_) => "replay",
             Cmd::Doctor(_) => "doctor",
             Cmd::Daemon(_) => "daemon",
             Cmd::Skills(_) => "skills",
@@ -212,6 +217,7 @@ async fn dispatch(cmd: Cmd, p: &mut Printer) -> Result<Done, CliError> {
         Cmd::Import(args) => cmd::import::run(args, p).await,
         Cmd::Parse(args) => cmd::parse::run(args, p).await,
         Cmd::History(args) => cmd::history::run(args, p).await,
+        Cmd::Replay(args) => cmd::replay::run(args, p).await,
         Cmd::Doctor(args) => cmd::doctor::run(args, p).await,
         Cmd::Daemon(args) => cmd::daemon::run(args, p).await,
         Cmd::Skills(args) => cmd::skills::run(args, p),
